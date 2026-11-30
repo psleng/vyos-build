@@ -78,7 +78,7 @@ index 1291369..05adca5 100644
  obj-y				+= misc.o
 diff --git a/drivers/char/fanout.c b/drivers/char/fanout.c
 new file mode 100644
-index 0000000..6b82eb4
+index 00000000..6b82eb4
 --- /dev/null
 +++ b/drivers/char/fanout.c
 @@ -0,0 +1,410 @@
@@ -494,7 +494,7 @@ index 0000000..6b82eb4
 +
 diff --git a/drivers/perle/Kconfig b/drivers/perle/Kconfig
 new file mode 100644
-index 0000000..93caa95
+index 00000000..93caa95
 --- /dev/null
 +++ b/drivers/perle/Kconfig
 @@ -0,0 +1,4 @@
@@ -504,7 +504,7 @@ index 0000000..93caa95
 +
 diff --git a/drivers/perle/Makefile b/drivers/perle/Makefile
 new file mode 100644
-index 0000000..1402266
+index 00000000..1402266
 --- /dev/null
 +++ b/drivers/perle/Makefile
 @@ -0,0 +1,7 @@
@@ -517,7 +517,7 @@ index 0000000..1402266
 +
 diff --git a/drivers/perle/perle_info.c b/drivers/perle/perle_info.c
 new file mode 100644
-index 0000000..606a7bd
+index 00000000..606a7bd
 --- /dev/null
 +++ b/drivers/perle/perle_info.c
 @@ -0,0 +1,153 @@
@@ -675,7 +675,7 @@ index 0000000..606a7bd
 +MODULE_DESCRIPTION("procfs for perle console server");
 +
 diff --git a/drivers/tty/serial/8250/8250.h b/drivers/tty/serial/8250/8250.h
-index 2d4f15d..75f2eab 100644
+index 2d4f15d..9eeb03f 100644
 --- a/drivers/tty/serial/8250/8250.h
 +++ b/drivers/tty/serial/8250/8250.h
 @@ -13,12 +13,17 @@
@@ -727,6 +727,21 @@ index 2d4f15d..75f2eab 100644
  	if (up->gpios)
  		mctrl_gpio_set(up->gpios, serial8250_MCR_to_TIOCM(value));
  }
+@@ -309,6 +329,14 @@ static inline int serial8250_in_MCR(struct uart_8250_port *up)
+ 		unsigned int mctrl_gpio = 0;
+ 
+ 		mctrl_gpio = mctrl_gpio_get_outputs(up->gpios, &mctrl_gpio);
++#ifdef CONFIG_PERLE_IOLAN
++		/*
++		 * DTR is a GPIO output with no readback, so discard the
++		 * DTR pad value and take DTR from the UART MCR register only.
++		*/
++		if (up->perle_port)
++			mctrl_gpio &= ~TIOCM_DTR;
++#endif
+ 		mctrl |= serial8250_TIOCM_to_MCR(mctrl_gpio);
+ 	}
+ 
 diff --git a/drivers/tty/serial/8250/8250_core.c b/drivers/tty/serial/8250/8250_core.c
 index e8363c8..5eddd77 100644
 --- a/drivers/tty/serial/8250/8250_core.c
@@ -848,7 +863,7 @@ index e8363c8..5eddd77 100644
  		uart->port.flags &= ~UPF_BOOT_AUTOCONF;
 diff --git a/drivers/tty/serial/8250/8250_perle.h b/drivers/tty/serial/8250/8250_perle.h
 new file mode 100644
-index 0000000..3109313
+index 00000000..456fd732
 --- /dev/null
 +++ b/drivers/tty/serial/8250/8250_perle.h
 @@ -0,0 +1,57 @@
@@ -912,7 +927,7 @@ index 0000000..3109313
 \ No newline at end of file
 diff --git a/drivers/tty/serial/8250/8250_perle_helper.c b/drivers/tty/serial/8250/8250_perle_helper.c
 new file mode 100644
-index 0000000..a1e6430
+index 00000000..a1e6430
 --- /dev/null
 +++ b/drivers/tty/serial/8250/8250_perle_helper.c
 @@ -0,0 +1,2236 @@
@@ -3154,7 +3169,7 @@ index 0000000..a1e6430
 +EXPORT_SYMBOL_GPL(perle_serial8250_get_rs232_rts_toggle);
 diff --git a/drivers/tty/serial/8250/8250_perleomap.c b/drivers/tty/serial/8250/8250_perleomap.c
 new file mode 100644
-index 0000000..cd23031
+index 00000000..cd23031
 --- /dev/null
 +++ b/drivers/tty/serial/8250/8250_perleomap.c
 @@ -0,0 +1,2041 @@
@@ -5200,7 +5215,7 @@ index 0000000..cd23031
 +MODULE_DESCRIPTION("OMAP 8250 Driver");
 +MODULE_LICENSE("GPL v2");
 diff --git a/drivers/tty/serial/8250/8250_platform.c b/drivers/tty/serial/8250/8250_platform.c
-index 69d8720..53a4f1a 100644
+index 69d8720f..53a4f1a 100644
 --- a/drivers/tty/serial/8250/8250_platform.c
 +++ b/drivers/tty/serial/8250/8250_platform.c
 @@ -14,6 +14,7 @@
@@ -5796,7 +5811,7 @@ index 602dfaf..7f3d094 100644
  }
  
 diff --git a/drivers/tty/serial/serial_mctrl_gpio.c b/drivers/tty/serial/serial_mctrl_gpio.c
-index 7b02c5c..a16d8aa 100644
+index 7b02c5c..a16d8aa5 100644
 --- a/drivers/tty/serial/serial_mctrl_gpio.c
 +++ b/drivers/tty/serial/serial_mctrl_gpio.c
 @@ -16,6 +16,15 @@
@@ -5897,7 +5912,7 @@ index 7b02c5c..a16d8aa 100644
  
 diff --git a/drivers/tty/serial/uart_trace.c b/drivers/tty/serial/uart_trace.c
 new file mode 100644
-index 0000000..2f0596f
+index 00000000..2f0596f
 --- /dev/null
 +++ b/drivers/tty/serial/uart_trace.c
 @@ -0,0 +1,364 @@
@@ -6281,7 +6296,7 @@ index 6c3055e..af71197 100644
  	}
 diff --git a/include/linux/perle_serial.h b/include/linux/perle_serial.h
 new file mode 100644
-index 0000000..3e2a14b
+index 00000000..3e2a14b
 --- /dev/null
 +++ b/include/linux/perle_serial.h
 @@ -0,0 +1,31 @@
@@ -6513,7 +6528,7 @@ index a95b2d1..4ae0fa7 100644
 +
  #endif
 diff --git a/include/linux/serial_core.h b/include/linux/serial_core.h
-index bdc2143..af13765 100644
+index bdc2143..af13765f 100644
 --- a/include/linux/serial_core.h
 +++ b/include/linux/serial_core.h
 @@ -404,6 +404,11 @@ struct uart_ops {
@@ -6825,7 +6840,7 @@ index 890ef29..ab29d35 100644
 +
  #endif /* __ASM_GENERIC_TERMBITS_H */
 diff --git a/include/uapi/linux/serial.h b/include/uapi/linux/serial.h
-index de9b473..a52d388 100644
+index de9b473..a52d388a 100644
 --- a/include/uapi/linux/serial.h
 +++ b/include/uapi/linux/serial.h
 @@ -153,6 +153,33 @@ struct serial_rs485 {
@@ -6863,7 +6878,7 @@ index de9b473..a52d388 100644
  	__u32	delay_rts_after_send;
  
 diff --git a/include/uapi/linux/tty_flags.h b/include/uapi/linux/tty_flags.h
-index cf25056..2e6787d 100644
+index cf25056..2e6787d6 100644
 --- a/include/uapi/linux/tty_flags.h
 +++ b/include/uapi/linux/tty_flags.h
 @@ -32,6 +32,9 @@
@@ -6888,7 +6903,7 @@ index cf25056..2e6787d 100644
  #define ASYNC_DEPRECATED	(ASYNC_SPLIT_TERMIOS | ASYNC_SESSION_LOCKOUT | \
 diff --git a/include/uapi/linux/uart_trace.h b/include/uapi/linux/uart_trace.h
 new file mode 100644
-index 0000000..544d51a
+index 00000000..544d51aa
 --- /dev/null
 +++ b/include/uapi/linux/uart_trace.h
 @@ -0,0 +1,86 @@

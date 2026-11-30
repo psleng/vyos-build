@@ -5636,7 +5636,7 @@ index a2ccbc5..cc6420d 100644
 +
 +obj-$(CONFIG_PERLE_IOLAN) += uart_trace.o
 diff --git a/drivers/tty/serial/serial_core.c b/drivers/tty/serial/serial_core.c
-index 602dfaf..7f3d094 100644
+index 602dfaf..d25f7ac 100644
 --- a/drivers/tty/serial/serial_core.c
 +++ b/drivers/tty/serial/serial_core.c
 @@ -34,6 +34,11 @@
@@ -5773,18 +5773,82 @@ index 602dfaf..7f3d094 100644
  	/*
  	 * Start up the serial port.
  	 */
-@@ -3074,6 +3134,10 @@ static const struct attribute_group tty_dev_attr_group = {
- 	.attrs = tty_dev_attrs,
- };
+@@ -2047,6 +2107,66 @@ static void uart_line_info(struct seq_file *m, struct uart_state *state)
+ 		if (uport->icount.buf_overrun)
+ 			seq_printf(m, " bo:%u", uport->icount.buf_overrun);
  
-+// #ifdef CONFIG_PERLE_IOLAN
-+// int perle_setProcSigScan(int dsline, int state);
-+// #endif
++#ifdef CONFIG_PERLE_IOLAN
++#define INFOBIT(bit, str) \
++	if (uport->mctrl & (bit) & info_mask) \
++		strncat(stat_buf, (str), sizeof(stat_buf) - \
++			strlen(stat_buf) - 2)
++#define STATBIT(bit, str) \
++	if (status & (bit) & stat_mask) \
++		strncat(stat_buf, (str), sizeof(stat_buf) - \
++		       strlen(stat_buf) - 2)
 +
- /**
-  * serial_core_add_one_port - attach a driver-defined port structure
-  * @drv: pointer to the uart low level driver structure for this port
-@@ -3135,6 +3199,14 @@ static int serial_core_add_one_port(struct uart_driver *drv, struct uart_port *u
++		/*
++		 * Only report the modem lines the serial port actually defined.
++		 * Modem lines are defined by the UART's device-tree node:
++		 *  - RTS/CTS: native pins, declared with "uart-has-rtscts"
++		 *    alongside the pinmux or "rts-gpios" & "cts-gpios".
++		 *  - DTR/DSR/DCD/RI: "dtr-gpios", "dsr-gpios", "dcd-gpios",
++		 *    "rng-gpios"
++		 * Lines not defined are masked out instead of printing the
++		 * state of a floating pin.
++		 */
++		{
++			struct device_node *np = uport->dev ? uport->dev->of_node : NULL;
++			unsigned int stat_mask = 0;
++			unsigned int info_mask = 0;
++
++			if (np)
++			{
++				if (of_property_present(np, "uart-has-rtscts"))
++				{
++					info_mask |= TIOCM_RTS;
++					stat_mask |= TIOCM_CTS;
++				}
++				if (of_property_present(np, "rts-gpios"))
++					info_mask |= TIOCM_RTS;
++				if (of_property_present(np, "cts-gpios"))
++					stat_mask |= TIOCM_CTS;
++				if (of_property_present(np, "dtr-gpios"))
++					info_mask |= TIOCM_DTR;
++				if (of_property_present(np, "dsr-gpios"))
++					stat_mask |= TIOCM_DSR;
++				if (of_property_present(np, "dcd-gpios"))
++					stat_mask |= TIOCM_CAR;
++				if (of_property_present(np, "rng-gpios"))
++					stat_mask |= TIOCM_RNG;
++			}
++
++			stat_buf[0] = '\0';
++			stat_buf[1] = '\0';
++			INFOBIT(TIOCM_RTS, "|RTS");
++			STATBIT(TIOCM_CTS, "|CTS");
++			INFOBIT(TIOCM_DTR, "|DTR");
++			STATBIT(TIOCM_DSR, "|DSR");
++			STATBIT(TIOCM_CAR, "|CD");
++			STATBIT(TIOCM_RNG, "|RI");
++			if (stat_buf[0])
++				stat_buf[0] = ' ';
++
++			seq_puts(m, stat_buf);
++		}
++#else /* !CONFIG_PERLE_IOLAN */
+ #define INFOBIT(bit, str) \
+ 	if (uport->mctrl & (bit)) \
+ 		strncat(stat_buf, (str), sizeof(stat_buf) - \
+@@ -2068,6 +2188,7 @@ static void uart_line_info(struct seq_file *m, struct uart_state *state)
+ 			stat_buf[0] = ' ';
+ 
+ 		seq_puts(m, stat_buf);
++#endif /* CONFIG_PERLE_IOLAN */
+ 	}
+ 	seq_putc(m, '\n');
+ #undef STATBIT
+@@ -3135,6 +3256,14 @@ static int serial_core_add_one_port(struct uart_driver *drv, struct uart_port *u
  	uart_port_set_cons(uport, drv->cons);
  	uport->minor = drv->tty_driver->minor_start + uport->line;
  
@@ -5799,7 +5863,7 @@ index 602dfaf..7f3d094 100644
  	if (uport->cons && uport->dev)
  		of_console_check(uport->dev->of_node, uport->cons->name, uport->line);
  
-@@ -3169,6 +3241,10 @@ static int serial_core_add_one_port(struct uart_driver *drv, struct uart_port *u
+@@ -3169,6 +3298,10 @@ static int serial_core_add_one_port(struct uart_driver *drv, struct uart_port *u
  		       uport->line);
  	}
  

@@ -57,11 +57,6 @@ service {
                     type key
                 }
             }
-            keys {
-                id myid {
-                    key mykey
-                }
-            }
             rest {
             }
         }

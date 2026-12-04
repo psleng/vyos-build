@@ -743,7 +743,7 @@ index 2d4f15d..9eeb03f 100644
  	}
  
 diff --git a/drivers/tty/serial/8250/8250_core.c b/drivers/tty/serial/8250/8250_core.c
-index e8363c8..5eddd77 100644
+index e8363c8..cdcde882 100644
 --- a/drivers/tty/serial/8250/8250_core.c
 +++ b/drivers/tty/serial/8250/8250_core.c
 @@ -34,6 +34,9 @@
@@ -830,9 +830,9 @@ index e8363c8..5eddd77 100644
 +		uart->rs232_rts_toggle_initial_timer.function = perle_serial8250_rs232_rts_toggle_initial_timer;
 +		uart->rs232_rts_toggle_initial_timer.data = (unsigned long)uart;
 +
-+		init_timer(&uart->signal_timer);
-+		uart->signal_timer.function = perle_serial8250_signal_timer;
-+		uart->signal_timer.data = (unsigned long)uart;
++		init_timer(&uart->cts_signal_timer);
++		uart->cts_signal_timer.function = perle_serial8250_cts_signal_timer;
++		uart->cts_signal_timer.data = (unsigned long)uart;
 +#else
 +		timer_setup(&uart->forward_idle_timer			, perle_serial8250_forward_idle_timer			, 0);
 +		timer_setup(&uart->forward_force_timer		   , perle_serial8250_forward_force_timer		   , 0);
@@ -840,7 +840,7 @@ index e8363c8..5eddd77 100644
 +		timer_setup(&uart->sigscan_delay_timer		   , perle_serial8250_sigscan_delay_timer		   , 0);
 +		timer_setup(&uart->rs232_rts_toggle_timer		, perle_serial8250_rs232_rts_toggle_timer		, 0);
 +		timer_setup(&uart->rs232_rts_toggle_initial_timer, perle_serial8250_rs232_rts_toggle_initial_timer, 0);
-+		timer_setup(&uart->signal_timer				  , perle_serial8250_signal_timer				  , 0);
++		timer_setup(&uart->cts_signal_timer			  , perle_serial8250_cts_signal_timer			  , 0);
 +#endif
 +	}
 +#endif /*CONFIG_PERLE_IOLAN*/
@@ -863,10 +863,10 @@ index e8363c8..5eddd77 100644
  		uart->port.flags &= ~UPF_BOOT_AUTOCONF;
 diff --git a/drivers/tty/serial/8250/8250_perle.h b/drivers/tty/serial/8250/8250_perle.h
 new file mode 100644
-index 00000000..456fd732
+index 00000000..b31d55a
 --- /dev/null
 +++ b/drivers/tty/serial/8250/8250_perle.h
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,63 @@
 +#ifndef _8250_PERLE_H
 +#define _8250_PERLE_H
 +
@@ -911,6 +911,12 @@ index 00000000..456fd732
 +int perle_serial_in_msr(struct uart_8250_port *up);
 +void perle_serial8250_flush_rx(struct uart_8250_port *up);
 +
++/* Force the CTS input to a software value instead of reading UART_MSR_CTS.
++ * Call after changing up->cts_force_enabled/up->cts_force_level to make the
++ * change take effect immediately (flow control, TIOCMIWAIT wakeup, icount),
++ * the same way a real CTS transition would. */
++void perle_cts_force_apply(struct uart_8250_port *up);
++
 +/* Trace routines */
 +void perle_trace_special(struct uart_8250_port *up, short sp);
 +
@@ -924,13 +930,12 @@ index 00000000..456fd732
 +#endif /* CONFIG_PERLE_IOLAN */
 +
 +#endif /* _8250_PERLE_H */
-\ No newline at end of file
 diff --git a/drivers/tty/serial/8250/8250_perle_helper.c b/drivers/tty/serial/8250/8250_perle_helper.c
 new file mode 100644
-index 00000000..a1e6430
+index 00000000..4d46b5c
 --- /dev/null
 +++ b/drivers/tty/serial/8250/8250_perle_helper.c
-@@ -0,0 +1,2236 @@
+@@ -0,0 +1,2302 @@
 +/*
 + * Helper routines for Perle IOLAN serial port support
 + *
@@ -1165,8 +1170,27 @@ index 00000000..a1e6430
 +int perle_serial_in_msr(struct uart_8250_port *up)
 +{
 +	int value;
++	unsigned char prev_cts = up->last_msr_read & UART_MSR_CTS;
 +
 +	value = serial_in(up, UART_MSR);
++
++	if (up->cts_force_enabled)
++	{
++		/*
++		 * To force CTS substitute the bit here
++		 * and fake the delta (UART_MSR_DCTS) bit
++		 * the same way the hardware would set it, so the existing
++		 * delta handling in serial8250_modem_status() (flow control,
++		 * TIOCMIWAIT wakeup, icount) fires normally off
++		 * forced value instead of the real pin.
++		 */
++		value &= ~(UART_MSR_CTS | UART_MSR_DCTS);
++		if (up->cts_force_level)
++			value |= UART_MSR_CTS;
++		if ((value & UART_MSR_CTS) != prev_cts)
++			value |= UART_MSR_DCTS;
++	}
++
 +	if (value & UART_MSR_CTS)
 +		up->last_msr_read |= UART_MSR_CTS;
 +	else
@@ -1200,6 +1224,49 @@ index 00000000..a1e6430
 +	return(value);
 +}
 +EXPORT_SYMBOL_GPL(perle_serial_in_msr);
++
++void perle_cts_force_apply(struct uart_8250_port *up)
++{
++	/*
++	 * Get the new forced CTS state and run it through
++	 * serial8250_modem_status(), which consumes the fake DCTS bit
++	 * from perle_serial_in_msr() above and triggers the same flow-control/
++	 * wakeup/icount side effects a genuine CTS transition would -- mirrors
++	 * mctrl_gpio_notify_change()'s role for the GPIO-backed signals.
++	 */
++	guard(uart_port_lock_irqsave)(&up->port);
++
++	/*
++	 * Force overrides the signal timer: forcing CTS turns the modem-status
++	 * interrupt off and stops the timer, un-forcing turns the interrupt
++	 * back on and restarts the timer.
++	 */
++	up->cts_signal_count = 0;
++	if (up->cts_force_enabled)
++		timer_delete(&up->cts_signal_timer);
++	else if (up->ier)
++		mod_timer(&up->cts_signal_timer, jiffies + SIGNAL_TIMER_TM);
++
++	/*
++	 * The CTS interrupt must be enabled here so the fake DCTS delta is
++	 * handled. A forced CTS already has it disabled (e.g. when only the
++	 * forced level changes), so enable it for both force and un-force.
++	 */
++	if (up->ier)
++	{
++		up->ier |= UART_IER_MSI;
++		serial_port_out(&up->port, UART_IER, up->ier);
++	}
++	serial8250_modem_status(up);
++
++	/* Forced CTS: disable the CTS interrupt again now that the delta has been handled. */
++	if (up->cts_force_enabled && up->ier)
++	{
++		up->ier &= ~UART_IER_MSI;
++		serial_port_out(&up->port, UART_IER, up->ier);
++	}
++}
++EXPORT_SYMBOL_GPL(perle_cts_force_apply);
 +
 +void perle_serial8250_flush_rx(struct uart_8250_port *up)
 +{
@@ -2159,23 +2226,27 @@ index 00000000..a1e6430
 +	return(0);
 +}
 +
-+void perle_serial8250_signal_timer(struct timer_list *t)
++void perle_serial8250_cts_signal_timer(struct timer_list *t)
 +{
-+	struct uart_8250_port *up = timer_container_of(up, t, signal_timer);
++	struct uart_8250_port *up = timer_container_of(up, t, cts_signal_timer);
 +	struct uart_port *port = &up->port;
 +
 +	scoped_guard(uart_port_lock_irq, port)
 +	{
-+		if (up->signal_count > SIGNAL_TIMER_CNT_MAX)
++		/* Forced CTS has its interrupt off and the timer stopped. */
++		if (up->cts_force_enabled)
++			return;
++
++		if (up->cts_signal_count > SIGNAL_TIMER_CNT_MAX)
 +		{
 +			up->ier |= UART_IER_MSI;
 +			serial_port_out(port, UART_IER, up->ier);  /* enable interrupts */
 +		}
-+		up->signal_count = 0;
-+		mod_timer(&up->signal_timer, jiffies + SIGNAL_TIMER_TM);
++		up->cts_signal_count = 0;
++		mod_timer(&up->cts_signal_timer, jiffies + SIGNAL_TIMER_TM);
 +	}
 +}
-+EXPORT_SYMBOL_GPL(perle_serial8250_signal_timer);
++EXPORT_SYMBOL_GPL(perle_serial8250_cts_signal_timer);
 +
 +/*
 + * signal scan delay timeout
@@ -3169,10 +3240,10 @@ index 00000000..a1e6430
 +EXPORT_SYMBOL_GPL(perle_serial8250_get_rs232_rts_toggle);
 diff --git a/drivers/tty/serial/8250/8250_perleomap.c b/drivers/tty/serial/8250/8250_perleomap.c
 new file mode 100644
-index 00000000..cd23031
+index 00000000..b046931
 --- /dev/null
 +++ b/drivers/tty/serial/8250/8250_perleomap.c
-@@ -0,0 +1,2041 @@
+@@ -0,0 +1,2042 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * 8250-core based driver for the OMAP internal UART
@@ -3990,8 +4061,9 @@ index 00000000..cd23031
 +	up->count = 0;
 +	up->buf_num = 0;
 +	up->get_count = 0;
-+	mod_timer(&up->signal_timer, jiffies + SIGNAL_TIMER_TM);
-+	up->signal_count = 0;
++	if (!up->cts_force_enabled)
++		mod_timer(&up->cts_signal_timer, jiffies + SIGNAL_TIMER_TM);
++	up->cts_signal_count = 0;
 +	up->mcr_mask=UART_MCR_DTR|UART_MCR_RTS|UART_MCR_OUT1|UART_MCR_OUT2|UART_MCR_LOOP;
 +	perle_sigScanDefault(up);
 +	// perleomap8250_console_fixup();
@@ -4060,7 +4132,7 @@ index 00000000..cd23031
 +	perle_fsmSigScan(up, FSMSS_EXIT, 0, 6);
 +	up->forwarding = 0;
 +
-+	timer_delete_sync(&up->signal_timer);
++	timer_delete_sync(&up->cts_signal_timer);
 +#endif /* CONFIG_PERLE_IOLAN */
 +}
 +
@@ -5280,7 +5352,7 @@ index 69d8720f..53a4f1a 100644
  	if (nr_uarts == 0)
  		return -ENODEV;
 diff --git a/drivers/tty/serial/8250/8250_port.c b/drivers/tty/serial/8250/8250_port.c
-index 455d558..faa641c 100644
+index 455d558..67b0ccf 100644
 --- a/drivers/tty/serial/8250/8250_port.c
 +++ b/drivers/tty/serial/8250/8250_port.c
 @@ -39,6 +39,12 @@
@@ -5393,7 +5465,17 @@ index 455d558..faa641c 100644
  {
  	struct uart_8250_port *up = up_to_u8250p(port);
  
-@@ -1584,6 +1609,7 @@ static void serial8250_enable_ms(struct uart_port *port)
+@@ -1579,11 +1604,16 @@ static void serial8250_enable_ms(struct uart_port *port)
+ 
+ 	mctrl_gpio_enable_ms(up->gpios);
+ 
+-	up->ier |= UART_IER_MSI;
++#ifdef CONFIG_PERLE_IOLAN
++	/* A forced CTS keeps its modem-status interrupt off. */
++	if (!(up->perle_port && up->cts_force_enabled))
++#endif
++		up->ier |= UART_IER_MSI;
+ 
  	guard(serial8250_rpm)(up);
  	serial_port_out(port, UART_IER, up->ier);
  }
@@ -5401,7 +5483,7 @@ index 455d558..faa641c 100644
  
  void serial8250_read_char(struct uart_8250_port *up, u16 lsr)
  {
-@@ -1737,10 +1763,53 @@ EXPORT_SYMBOL_GPL(serial8250_tx_chars);
+@@ -1737,10 +1767,55 @@ EXPORT_SYMBOL_GPL(serial8250_tx_chars);
  unsigned int serial8250_modem_status(struct uart_8250_port *up)
  {
  	struct uart_port *port = &up->port;
@@ -5423,13 +5505,15 @@ index 455d558..faa641c 100644
 +	{
 +		if (!(up->mcr & UART_MCR_AFE))
 +		{
-+			/* Reset signal_count if there's a real delta, otherwise increment */
-+			if (status & UART_MSR_ANY_DELTA)
-+				up->signal_count = 0;
-+			else
-+				up->signal_count++;
++			/*
++			 * Count CTS changes only. A forced CTS is not counted: its
++			 * interrupt is disabled by perle_cts_force_apply(), and it must
++			 * stay enabled until the fake delta below has been handled.
++			 */
++			if (!up->cts_force_enabled && (status & UART_MSR_DCTS))
++				up->cts_signal_count++;
 +
-+			if (up->signal_count > SIGNAL_TIMER_CNT_MAX)
++			if (up->cts_signal_count > SIGNAL_TIMER_CNT_MAX)
 +			{
 +				up->ier &= ~UART_IER_MSI;
 +				serial_port_out(port, UART_IER, up->ier);  /* disable interrupts */
@@ -5455,7 +5539,7 @@ index 455d558..faa641c 100644
  	if (status & UART_MSR_ANY_DELTA && up->ier & UART_IER_MSI &&
  	    port->state != NULL) {
  		if (status & UART_MSR_TERI)
-@@ -1828,13 +1897,41 @@ void serial8250_handle_irq_locked(struct uart_port *port, unsigned int iir)
+@@ -1828,13 +1903,41 @@ void serial8250_handle_irq_locked(struct uart_port *port, unsigned int iir)
  		d = irq_get_irq_data(port->irq);
  		if (d && irqd_is_wakeup_set(d))
  			pm_wakeup_event(tport->tty->dev, 0);
@@ -5497,7 +5581,7 @@ index 455d558..faa641c 100644
  		else if (!up->dma->tx_running)
  			__stop_tx(up);
  	}
-@@ -1882,7 +1979,14 @@ static int serial8250_tx_threshold_handle_irq(struct uart_port *port)
+@@ -1882,7 +1985,14 @@ static int serial8250_tx_threshold_handle_irq(struct uart_port *port)
  		struct uart_8250_port *up = up_to_u8250p(port);
  
  		guard(uart_port_lock_irqsave)(port);
@@ -5512,7 +5596,7 @@ index 455d558..faa641c 100644
  	}
  
  	iir = serial_port_in(port, UART_IIR);
-@@ -1912,6 +2016,12 @@ unsigned int serial8250_do_get_mctrl(struct uart_port *port)
+@@ -1912,6 +2022,12 @@ unsigned int serial8250_do_get_mctrl(struct uart_port *port)
  		status = serial8250_modem_status(up);
  
  	val = serial8250_MSR_to_TIOCM(status);
@@ -5525,7 +5609,7 @@ index 455d558..faa641c 100644
  	if (up->gpios)
  		return mctrl_gpio_get(up->gpios, &val);
  
-@@ -1929,18 +2039,29 @@ static unsigned int serial8250_get_mctrl(struct uart_port *port)
+@@ -1929,18 +2045,29 @@ static unsigned int serial8250_get_mctrl(struct uart_port *port)
  void serial8250_do_set_mctrl(struct uart_port *port, unsigned int mctrl)
  {
  	struct uart_8250_port *up = up_to_u8250p(port);
@@ -5557,7 +5641,7 @@ index 455d558..faa641c 100644
  	if (port->rs485.flags & SER_RS485_ENABLED)
  		return;
  
-@@ -1949,11 +2070,20 @@ static void serial8250_set_mctrl(struct uart_port *port, unsigned int mctrl)
+@@ -1949,11 +2076,20 @@ static void serial8250_set_mctrl(struct uart_port *port, unsigned int mctrl)
  	else
  		serial8250_do_set_mctrl(port, mctrl);
  }
@@ -5579,7 +5663,7 @@ index 455d558..faa641c 100644
  	guard(serial8250_rpm)(up);
  	guard(uart_port_lock_irqsave)(port);
  
-@@ -1963,6 +2093,7 @@ static void serial8250_break_ctl(struct uart_port *port, int break_state)
+@@ -1963,6 +2099,7 @@ static void serial8250_break_ctl(struct uart_port *port, int break_state)
  		up->lcr &= ~UART_LCR_SBC;
  	serial_port_out(port, UART_LCR, up->lcr);
  }
@@ -5587,7 +5671,19 @@ index 455d558..faa641c 100644
  
  /* Returns true if @bits were set, false on timeout */
  static bool wait_for_lsr(struct uart_8250_port *up, int bits)
-@@ -3180,6 +3311,11 @@ static const struct uart_ops serial8250_pops = {
+@@ -2714,6 +2851,11 @@ static void serial8250_set_ier(struct uart_port *port, struct ktermios *termios)
+ 	up->ier &= ~UART_IER_MSI;
+ 	if (!(up->bugs & UART_BUG_NOMSR) && UART_ENABLE_MS(&up->port, termios->c_cflag))
+ 		up->ier |= UART_IER_MSI;
++#ifdef CONFIG_PERLE_IOLAN
++	/* A forced CTS keeps its modem-status interrupt off. */
++	if (up->perle_port && up->cts_force_enabled)
++		up->ier &= ~UART_IER_MSI;
++#endif
+ 	if (up->capabilities & UART_CAP_UUE)
+ 		up->ier |= UART_IER_UUE;
+ 	if (up->capabilities & UART_CAP_RTOIE)
+@@ -3180,6 +3322,11 @@ static const struct uart_ops serial8250_pops = {
  	.poll_get_char = serial8250_get_poll_char,
  	.poll_put_char = serial8250_put_poll_char,
  #endif
@@ -5636,7 +5732,7 @@ index a2ccbc5..cc6420d 100644
 +
 +obj-$(CONFIG_PERLE_IOLAN) += uart_trace.o
 diff --git a/drivers/tty/serial/serial_core.c b/drivers/tty/serial/serial_core.c
-index 602dfaf..d25f7ac 100644
+index 602dfaf..7da8357 100644
 --- a/drivers/tty/serial/serial_core.c
 +++ b/drivers/tty/serial/serial_core.c
 @@ -34,6 +34,11 @@
@@ -5740,7 +5836,7 @@ index 602dfaf..d25f7ac 100644
  
 +#ifdef CONFIG_PERLE_IOLAN
 +	uport = uart_port_check(state);
-+	if (!!uport && uport->ops->uart_trace_add_ioctl)
++	if (uport && uport->ops->uart_trace_add_ioctl)
 +		uport->ops->uart_trace_add_ioctl(uport, cmd);
 +#endif
  
@@ -5848,7 +5944,18 @@ index 602dfaf..d25f7ac 100644
  	}
  	seq_putc(m, '\n');
  #undef STATBIT
-@@ -3135,6 +3256,14 @@ static int serial_core_add_one_port(struct uart_driver *drv, struct uart_port *u
+@@ -3074,6 +3195,10 @@ static const struct attribute_group tty_dev_attr_group = {
+ 	.attrs = tty_dev_attrs,
+ };
+ 
++// #ifdef CONFIG_PERLE_IOLAN
++// int perle_setProcSigScan(int dsline, int state);
++// #endif
++
+ /**
+  * serial_core_add_one_port - attach a driver-defined port structure
+  * @drv: pointer to the uart low level driver structure for this port
+@@ -3135,6 +3260,14 @@ static int serial_core_add_one_port(struct uart_driver *drv, struct uart_port *u
  	uart_port_set_cons(uport, drv->cons);
  	uport->minor = drv->tty_driver->minor_start + uport->line;
  
@@ -5863,7 +5970,7 @@ index 602dfaf..d25f7ac 100644
  	if (uport->cons && uport->dev)
  		of_console_check(uport->dev->of_node, uport->cons->name, uport->line);
  
-@@ -3169,6 +3298,10 @@ static int serial_core_add_one_port(struct uart_driver *drv, struct uart_port *u
+@@ -3169,6 +3302,10 @@ static int serial_core_add_one_port(struct uart_driver *drv, struct uart_port *u
  		       uport->line);
  	}
  
@@ -5875,26 +5982,115 @@ index 602dfaf..d25f7ac 100644
  }
  
 diff --git a/drivers/tty/serial/serial_mctrl_gpio.c b/drivers/tty/serial/serial_mctrl_gpio.c
-index 7b02c5c..a16d8aa5 100644
+index 7b02c5c..a927276 100644
 --- a/drivers/tty/serial/serial_mctrl_gpio.c
 +++ b/drivers/tty/serial/serial_mctrl_gpio.c
-@@ -16,6 +16,15 @@
+@@ -16,11 +16,48 @@
  
  #include "serial_mctrl_gpio.h"
  
 +#ifdef CONFIG_PERLE_IOLAN
++#include <linux/kobject.h>
++#include <linux/sysfs.h>
++#include <linux/timer.h>
++#include <linux/spinlock.h>
 +#include <linux/serial_8250.h>
 +#include "linux/uart_trace.h"
 +
 +unsigned short MSR2TIOCM(unsigned char msr);
++void perle_cts_force_apply(struct uart_8250_port *up);
 +
 +// #define PERLE_SERIAL_DEBUG
++
++#define MCTRL_GPIO_SIG_CNT_MAX	50	/* changes per period before the IRQ is disabled */
++#define MCTRL_GPIO_SIG_TM	HZ	/* per-signal timer period */
++
++struct mctrl_gpios;
++
++/*
++ * Per GPIO input signal: change counter, timer and IRQ state. Same storm
++ * scheme as CTS, but CTS itself is tracked in the 8250 driver, not here.
++ */
++struct mctrl_gpio_sig {
++	struct mctrl_gpios *gpios;
++	struct timer_list timer;
++	unsigned int count;
++	bool irq_off;
++};
 +#endif /*CONFIG_PERLE_IOLAN*/
 +
  struct mctrl_gpios {
  	struct uart_port *port;
  	struct gpio_desc *gpio[UART_GPIO_MAX];
-@@ -173,11 +182,30 @@ struct mctrl_gpios *mctrl_gpio_init_noauto(struct device *dev, unsigned int idx)
+ 	int irq[UART_GPIO_MAX];
+ 	unsigned int mctrl_prev;
++#ifdef CONFIG_PERLE_IOLAN
++	spinlock_t lock;
++	struct mctrl_gpio_sig sig[UART_GPIO_MAX];
++	unsigned int input_force_mask;
++	unsigned int input_force_level;
++	struct kobject kobj;
++#endif
+ 	bool mctrl_on;
+ };
+ 
+@@ -42,6 +79,35 @@ static bool mctrl_gpio_flags_is_dir_out(unsigned int idx)
+ 	return mctrl_gpios_desc[idx].flags & GPIOD_FLAGS_BIT_DIR_OUT;
+ }
+ 
++#ifdef CONFIG_PERLE_IOLAN
++/* Enable/disable one input IRQ; repeated calls with the same state are ignored. */
++static void mctrl_gpio_irq_set(struct mctrl_gpios *gpios, unsigned int i, bool on)
++{
++	struct mctrl_gpio_sig *sig = &gpios->sig[i];
++
++	guard(spinlock_irqsave)(&gpios->lock);
++
++	/*
++	 * A forced signal must stay off, and nothing may be re-enabled once
++	 * monitoring is off. This covers a timer callback racing with a force
++	 * or with mctrl_gpio_disable_ms().
++	 */
++	if (on && (!gpios->mctrl_on || (gpios->input_force_mask & mctrl_gpios_desc[i].mctrl)))
++		return;
++
++	if (on && sig->irq_off)
++	{
++		WRITE_ONCE(sig->irq_off, false);
++		enable_irq(gpios->irq[i]);
++	}
++	else if (!on && !sig->irq_off)
++	{
++		WRITE_ONCE(sig->irq_off, true);
++		disable_irq_nosync(gpios->irq[i]);
++	}
++}
++#endif /*CONFIG_PERLE_IOLAN*/
++
+ /**
+  * mctrl_gpio_set - set gpios according to mctrl state
+  * @gpios: gpios to set
+@@ -103,6 +169,19 @@ unsigned int mctrl_gpio_get(struct mctrl_gpios *gpios, unsigned int *mctrl)
+ 
+ 	for (i = 0; i < UART_GPIO_MAX; i++) {
+ 		if (gpios->gpio[i] && !mctrl_gpio_flags_is_dir_out(i)) {
++#ifdef CONFIG_PERLE_IOLAN
++			unsigned int bit = mctrl_gpios_desc[i].mctrl;
++
++			/* Forced input: do not read the pin, use the fixed level. */
++			if (gpios->input_force_mask & bit)
++			{
++				if (gpios->input_force_level & bit)
++					*mctrl |= bit;
++				else
++					*mctrl &= ~bit;
++				continue;
++			}
++#endif /* CONFIG_PERLE_IOLAN */
+ 			if (gpiod_get_value(gpios->gpio[i]))
+ 				*mctrl |= mctrl_gpios_desc[i].mctrl;
+ 			else
+@@ -173,7 +252,155 @@ struct mctrl_gpios *mctrl_gpio_init_noauto(struct device *dev, unsigned int idx)
  }
  EXPORT_SYMBOL_GPL(mctrl_gpio_init_noauto);
  
@@ -5913,23 +6109,26 @@ index 7b02c5c..a16d8aa5 100644
 +#endif /*CONFIG_PERLE_IOLAN*/
 +
  #define MCTRL_ANY_DELTA (TIOCM_RI | TIOCM_DSR | TIOCM_CD | TIOCM_CTS)
- static irqreturn_t mctrl_gpio_irq_handle(int irq, void *context)
- {
- 	struct mctrl_gpios *gpios = context;
- 	struct uart_port *port = gpios->port;
 +
 +#ifdef CONFIG_PERLE_IOLAN
-+    struct uart_8250_port *up = up_to_u8250p(port);
-+#endif
++/*
++ * mctrl_gpio_notify_change - report a new mctrl input state to the tty/uart
++ * core, exactly as a real GPIO edge interrupt would.
++ * @gpios: gpios instance
++ * @mctrl: freshly sampled (or forced) mctrl value
++ */
++static void mctrl_gpio_notify_change(struct mctrl_gpios *gpios, u32 mctrl)
++{
++	struct uart_port *port = gpios->port;
++	struct uart_8250_port *up = up_to_u8250p(port);
++	u32 mctrl_diff;
++	unsigned long flags;
 +
- 	u32 mctrl = gpios->mctrl_prev;
- 	u32 mctrl_diff;
- 	unsigned long flags;
-@@ -189,6 +217,40 @@ static irqreturn_t mctrl_gpio_irq_handle(int irq, void *context)
- 	mctrl_diff = mctrl ^ gpios->mctrl_prev;
- 	gpios->mctrl_prev = mctrl;
- 
-+#ifdef CONFIG_PERLE_IOLAN
++	uart_port_lock_irqsave(port, &flags);
++
++	mctrl_diff = mctrl ^ gpios->mctrl_prev;
++	gpios->mctrl_prev = mctrl;
++
 +	up->mctrl_prev = mctrl;
 +
 +	if (mctrl_diff & MCTRL_ANY_DELTA && port->state != NULL) {
@@ -5956,23 +6155,378 @@ index 7b02c5c..a16d8aa5 100644
 +        if(up->traceMask & TRACE_BITS_SIGNALS)
 +            uartTraceAddSignals(up->tracePortIndex, &up->traceSignals, up->last_mcr_written, up->last_msr_read);
 +
++        /* Same accounting as serial8250_modem_status(): RI on one edge, DSR on both. */
++        if ((mctrl_diff & mctrl) & TIOCM_RNG)
++            port->icount.rng++;
++
++        if (mctrl_diff & TIOCM_DSR)
++            port->icount.dsr++;
++
 +        if (mctrl_diff & TIOCM_CD)
-+        {
 +            uart_handle_dcd_change(port, mctrl & TIOCM_CD);
-+            wake_up_interruptible(&port->state->port.delta_msr_wait);
-+        }
++
++        wake_up_interruptible(&port->state->port.delta_msr_wait);
 +    }
++
++	uart_port_unlock_irqrestore(port, flags);
++}
++
++/*
++ * Per-signal timer, same scheme as the 8250 cts_signal_timer: once a signal
++ * has changed more than MCTRL_GPIO_SIG_CNT_MAX times in one period its IRQ is
++ * disabled, and this timer turns it back on and restarts the count. A forced
++ * signal keeps its IRQ off; the force overrides the timer.
++ */
++static void mctrl_gpio_sig_timer(struct timer_list *t)
++{
++	struct mctrl_gpio_sig *sig = timer_container_of(sig, t, timer);
++	struct mctrl_gpios *gpios = sig->gpios;
++	unsigned int i = sig - gpios->sig;
++	bool reenable;
++	u32 mctrl;
++
++	/* A forced signal has its IRQ off and its timer stopped. */
++	if (!gpios->mctrl_on || (gpios->input_force_mask & mctrl_gpios_desc[i].mctrl))
++		return;
++
++	/*
++	 * Decide on the IRQ state, not on the count. The handler can bump the
++	 * count past the limit on another CPU just before this timer resets it,
++	 * and only disable the IRQ afterwards. Going by the count would then
++	 * see 0 on the next tick and leave the IRQ off for good.
++	 */
++	reenable = READ_ONCE(sig->irq_off);
++	sig->count = 0;
++	mod_timer(&sig->timer, jiffies + MCTRL_GPIO_SIG_TM);
++
++	if (reenable)
++	{
++		mctrl_gpio_irq_set(gpios, i, true);
++		mctrl = gpios->mctrl_prev;
++		mctrl_gpio_get(gpios, &mctrl);
++		mctrl_gpio_notify_change(gpios, mctrl);
++	}
++}
++
++static irqreturn_t mctrl_gpio_irq_handle(int irq, void *context)
++{
++	struct mctrl_gpios *gpios = context;
++	u32 mctrl = gpios->mctrl_prev;
++	enum mctrl_gpio_idx i;
++
++	if (!gpios->mctrl_on)
++		return IRQ_HANDLED;
++
++	for (i = 0; i < UART_GPIO_MAX; i++)
++	{
++		if (gpios->irq[i] == irq)
++			break;
++	}
++
++	if (i < UART_GPIO_MAX)
++	{
++		struct mctrl_gpio_sig *sig = &gpios->sig[i];
++
++		if (READ_ONCE(sig->irq_off))
++			return IRQ_HANDLED;
++
++		if (++sig->count > MCTRL_GPIO_SIG_CNT_MAX)
++		{
++			mctrl_gpio_irq_set(gpios, i, false);
++			printk_deferred(KERN_WARNING "%s: modem GPIO %s interrupt storm detected; IRQ disabled\n", dev_name(gpios->port->dev), mctrl_gpios_desc[i].name);
++		}
++	}
++
++	mctrl_gpio_get(gpios, &mctrl);
++	mctrl_gpio_notify_change(gpios, mctrl);
++
++	return IRQ_HANDLED;
++}
 +#else
- 	if (mctrl_diff & MCTRL_ANY_DELTA && port->state != NULL) {
- 		if ((mctrl_diff & mctrl) & TIOCM_RI)
- 			port->icount.rng++;
-@@ -204,6 +266,7 @@ static irqreturn_t mctrl_gpio_irq_handle(int irq, void *context)
+ static irqreturn_t mctrl_gpio_irq_handle(int irq, void *context)
+ {
+ 	struct mctrl_gpios *gpios = context;
+@@ -209,6 +436,161 @@ static irqreturn_t mctrl_gpio_irq_handle(int irq, void *context)
  
- 		wake_up_interruptible(&port->state->port.delta_msr_wait);
- 	}
+ 	return IRQ_HANDLED;
+ }
 +#endif /*CONFIG_PERLE_IOLAN*/
++
++#ifdef CONFIG_PERLE_IOLAN
++/*
++ * Force input signals instead of reading them, per port, via sysfs:
++ *   .../<uart-device>/mctrl_gpio/input_force_mask  (CTS=0x20 CD=0x40 RNG=0x80 DSR=0x100)
++ *   .../<uart-device>/mctrl_gpio/input_force_level (1 = asserted, 0 = deasserted)
++ *
++ * A forced signal has its IRQ and timer stopped; un-forcing restores them.
++ * Each signal is independent. CTS has no GPIO, so it is passed to the 8250 port
++ * (cts_force_enabled/cts_force_level) and applied by perle_cts_force_apply().
++ */
++static void mctrl_gpio_force_apply(struct mctrl_gpios *gpios)
++{
++	struct uart_8250_port *up;
++	bool cts_en, cts_lvl;
++	enum mctrl_gpio_idx i;
++	u32 mctrl;
++
++	if (!gpios->port)
++		return;
++
++	up = up_to_u8250p(gpios->port);
++
++	/* Only touch the CTS modem-status interrupt when CTS force changes. */
++	cts_en = gpios->input_force_mask & TIOCM_CTS;
++	cts_lvl = cts_en && (gpios->input_force_level & TIOCM_CTS);
++	if (cts_en != up->cts_force_enabled || (cts_en && cts_lvl != up->cts_force_level))
++	{
++		up->cts_force_enabled = cts_en;
++		up->cts_force_level = cts_lvl;
++		perle_cts_force_apply(up);
++	}
++
++	if (!gpios->mctrl_on)
++		return;
++
++	for (i = 0; i < UART_GPIO_MAX; i++)
++	{
++		unsigned int bit = mctrl_gpios_desc[i].mctrl;
++
++		if (mctrl_gpio_flags_is_dir_out(i) || !gpios->gpio[i] || !gpios->irq[i])
++			continue;
++
++		gpios->sig[i].count = 0;
++		if (gpios->input_force_mask & bit)
++		{
++			mctrl_gpio_irq_set(gpios, i, false);
++			timer_delete(&gpios->sig[i].timer);
++		}
++		else
++		{
++			mctrl_gpio_irq_set(gpios, i, true);
++			if (!timer_pending(&gpios->sig[i].timer))
++				mod_timer(&gpios->sig[i].timer,
++					  jiffies + MCTRL_GPIO_SIG_TM);
++		}
++	}
++
++	mctrl = gpios->mctrl_prev;
++	mctrl_gpio_get(gpios, &mctrl);
++	mctrl_gpio_notify_change(gpios, mctrl);
++}
++
++static ssize_t input_force_mask_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	struct mctrl_gpios *gpios = container_of(kobj, struct mctrl_gpios, kobj);
++	return sysfs_emit(buf, "0x%x\n", gpios->input_force_mask);
++}
++
++static ssize_t input_force_mask_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
++{
++	struct mctrl_gpios *gpios = container_of(kobj, struct mctrl_gpios, kobj);
++	unsigned int val;
++	int ret;
++
++	ret = kstrtouint(buf, 0, &val);
++	if (ret)
++		return ret;
++
++	scoped_guard(spinlock_irqsave, &gpios->lock)
++		gpios->input_force_mask = val;
++	mctrl_gpio_force_apply(gpios);
++
++	return count;
++}
++
++static ssize_t input_force_level_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	struct mctrl_gpios *gpios = container_of(kobj, struct mctrl_gpios, kobj);
++	return sysfs_emit(buf, "0x%x\n", gpios->input_force_level);
++}
++
++static ssize_t input_force_level_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
++{
++	struct mctrl_gpios *gpios = container_of(kobj, struct mctrl_gpios, kobj);
++	unsigned int val;
++	int ret;
++
++	ret = kstrtouint(buf, 0, &val);
++	if (ret)
++		return ret;
++
++	scoped_guard(spinlock_irqsave, &gpios->lock)
++		gpios->input_force_level = val;
++	mctrl_gpio_force_apply(gpios);
++
++	return count;
++}
++
++static struct kobj_attribute attr_input_force_mask = __ATTR_RW(input_force_mask);
++static struct kobj_attribute attr_input_force_level = __ATTR_RW(input_force_level);
++
++static struct attribute *mctrl_gpio_force_attrs[] = {
++	&attr_input_force_mask.attr,
++	&attr_input_force_level.attr,
++	NULL,
++};
++
++static const struct attribute_group mctrl_gpio_force_attr_group = {
++	.attrs = mctrl_gpio_force_attrs,
++};
++
++/*
++ * Empty on purpose. The kobject is embedded in struct mctrl_gpios, which is
++ * allocated with devm_kzalloc() and freed by the device core, so release() must
++ * not free it. The callback only exists because a kobj_type is expected to have one.
++ */
++static void mctrl_gpio_kobj_release(struct kobject *kobj)
++{
++}
++
++static struct kobj_type mctrl_gpio_ktype = {
++	.sysfs_ops = &kobj_sysfs_ops,
++	.release = mctrl_gpio_kobj_release,
++};
++
++static void mctrl_gpio_sysfs_remove(void *data)
++{
++	struct mctrl_gpios *gpios = data;
++
++	sysfs_remove_group(&gpios->kobj, &mctrl_gpio_force_attr_group);
++	kobject_put(&gpios->kobj);
++}
++
++/* shutdown, not just delete: the callback re-arms itself, shutdown stops that too */
++static void mctrl_gpio_timers_stop(void *data)
++{
++	struct mctrl_gpios *gpios = data;
++	enum mctrl_gpio_idx i;
++
++	for (i = 0; i < UART_GPIO_MAX; i++)
++		timer_shutdown_sync(&gpios->sig[i].timer);
++}
++#endif /* CONFIG_PERLE_IOLAN */
  
- 	uart_port_unlock_irqrestore(port, flags);
+ /**
+  * mctrl_gpio_init - initialize uart gpios
+@@ -225,6 +607,9 @@ struct mctrl_gpios *mctrl_gpio_init(struct uart_port *port, unsigned int idx)
+ {
+ 	struct mctrl_gpios *gpios;
+ 	enum mctrl_gpio_idx i;
++#ifdef CONFIG_PERLE_IOLAN
++	int ret;
++#endif
+ 
+ 	gpios = mctrl_gpio_init_noauto(port->dev, idx);
+ 	if (IS_ERR(gpios))
+@@ -232,6 +617,48 @@ struct mctrl_gpios *mctrl_gpio_init(struct uart_port *port, unsigned int idx)
+ 
+ 	gpios->port = port;
+ 
++#ifdef CONFIG_PERLE_IOLAN
++	spin_lock_init(&gpios->lock);
++	for (i = 0; i < UART_GPIO_MAX; i++)
++	{
++		gpios->sig[i].gpios = gpios;
++		timer_setup(&gpios->sig[i].timer, mctrl_gpio_sig_timer, 0);
++	}
++
++	/* Registered before the sysfs and IRQ cleanups, so it runs after them. */
++	ret = devm_add_action_or_reset(port->dev, mctrl_gpio_timers_stop, gpios);
++	if (ret)
++		return ERR_PTR(ret);
++
++	/*
++	 * Expose a per-port, runtime-writable sysfs knob so the forced
++	 * signals/level can be set independently for each UART instance,
++	 * with no compile-time or DT values involved. Defaults stay at 0
++	 * (pins read normally) until userspace writes them.
++	 */
++	ret = kobject_init_and_add(&gpios->kobj, &mctrl_gpio_ktype, &port->dev->kobj, "mctrl_gpio");
++	if (ret)
++	{
++		printk_deferred(KERN_WARNING "%s: Failed to create mctrl_gpio sysfs dir (err=%d)\n", dev_name(port->dev), ret);
++		kobject_put(&gpios->kobj);
++	}
++	else
++	{
++		ret = sysfs_create_group(&gpios->kobj, &mctrl_gpio_force_attr_group);
++		if (ret)
++		{
++			printk_deferred(KERN_WARNING "%s: Failed to create mctrl_gpio sysfs attrs (err=%d)\n", dev_name(port->dev), ret);
++			kobject_put(&gpios->kobj);
++		}
++		else
++		{
++			ret = devm_add_action_or_reset(port->dev, mctrl_gpio_sysfs_remove, gpios);
++			if (ret)
++				printk_deferred(KERN_WARNING "%s: Failed to register mctrl_gpio sysfs cleanup (err=%d)\n", dev_name(port->dev), ret);
++		}
++	}
++#endif /* CONFIG_PERLE_IOLAN */
++
+ 	for (i = 0; i < UART_GPIO_MAX; ++i) {
+ 		int ret;
+ 
+@@ -248,7 +675,19 @@ struct mctrl_gpios *mctrl_gpio_init(struct uart_port *port, unsigned int idx)
+ 		gpios->irq[i] = ret;
+ 
+ 		/* irqs should only be enabled in .enable_ms */
++#ifdef CONFIG_PERLE_IOLAN
++		/*
++		 * The GPIO irqchip has no .irq_disable and its flow handler
++		 * does not mask a disabled line, so a lazy disable_irq()
++		 * leaves the edge detection armed and every edge still
++		 * interrupts the CPU through the bank interrupt. Make
++		 * disable_irq() mask the line in hardware.
++		 */
++		irq_set_status_flags(gpios->irq[i], IRQ_NOAUTOEN | IRQ_DISABLE_UNLAZY);
++		gpios->sig[i].irq_off = true;
++#else
+ 		irq_set_status_flags(gpios->irq[i], IRQ_NOAUTOEN);
++#endif
+ 
+ 		ret = devm_request_irq(port->dev, gpios->irq[i],
+ 				       mctrl_gpio_irq_handle,
+@@ -291,7 +730,17 @@ void mctrl_gpio_enable_ms(struct mctrl_gpios *gpios)
+ 		if (!gpios->irq[i])
+ 			continue;
+ 
++#ifdef CONFIG_PERLE_IOLAN
++		gpios->sig[i].count = 0;
++		/* a forced signal keeps its IRQ off and its timer stopped */
++		if (gpios->input_force_mask & mctrl_gpios_desc[i].mctrl)
++			continue;
++
++		mctrl_gpio_irq_set(gpios, i, true);
++		mod_timer(&gpios->sig[i].timer, jiffies + MCTRL_GPIO_SIG_TM);
++#else
+ 		enable_irq(gpios->irq[i]);
++#endif
+ 	}
+ }
+ EXPORT_SYMBOL_GPL(mctrl_gpio_enable_ms);
+@@ -312,10 +761,21 @@ static void mctrl_gpio_disable_ms(struct mctrl_gpios *gpios, bool sync)
+ 		if (!gpios->irq[i])
+ 			continue;
+ 
++#ifdef CONFIG_PERLE_IOLAN
+ 		if (sync)
+-			disable_irq(gpios->irq[i]);
++			timer_delete_sync(&gpios->sig[i].timer);
+ 		else
++			timer_delete(&gpios->sig[i].timer);
++
++		mctrl_gpio_irq_set(gpios, i, false);
++		if (sync)
++			synchronize_irq(gpios->irq[i]);
++#else
++		if (!sync)
+ 			disable_irq_nosync(gpios->irq[i]);
++		else
++			disable_irq(gpios->irq[i]);
++#endif
+ 	}
+ }
  
 diff --git a/drivers/tty/serial/uart_trace.c b/drivers/tty/serial/uart_trace.c
 new file mode 100644
@@ -6396,7 +6950,7 @@ index 00000000..3e2a14b
 +#endif  // _LINUX_PERLE_SERIAL_H
 +
 diff --git a/include/linux/serial_8250.h b/include/linux/serial_8250.h
-index a95b2d1..4ae0fa7 100644
+index a95b2d1..8bb081b 100644
 --- a/include/linux/serial_8250.h
 +++ b/include/linux/serial_8250.h
 @@ -12,6 +12,10 @@
@@ -6421,12 +6975,20 @@ index a95b2d1..4ae0fa7 100644
  	unsigned char		cur_iotype;	/* Running I/O type */
  	unsigned int		rpm_tx_active;
  	unsigned char		canary;		/* non-zero during system sleep
-@@ -161,6 +169,129 @@ struct uart_8250_port {
+@@ -161,6 +169,137 @@ struct uart_8250_port {
  	void			(*dl_write)(struct uart_8250_port *up, u32 value);
  
  	struct uart_8250_em485 *em485;
 +#ifdef CONFIG_PERLE_IOLAN
 +	bool perle_port;  /* true if this port is managed by the Perle driver */
++	/*
++	 * CTS is read straight from UART_MSR_CTS (no GPIO backing it, unlike
++	 * DSR/DCD/RNG), so it needs its own software override instead of the
++	 * mctrl_gpios input_force_mask/level mechanism. See perle_serial_in_msr()
++	 * in 8250_perle_helper.c.
++	 */
++	bool			cts_force_enabled;	/* bypass reading UART_MSR_CTS */
++	bool			cts_force_level;	/* forced level: true=asserted/high */
 +	int uart_port_index;		/* index of port on chips (master+slave) */
 +	int baud;
 +	/* on the iolan V, each serial port card has 2 exar chips in a master/slave configuration */
@@ -6544,14 +7106,14 @@ index a95b2d1..4ae0fa7 100644
 +	unsigned short		rts_toggle_initial_delay;
 +	unsigned short		rts_toggle_final_delay;
 +
-+	struct timer_list	signal_timer;
-+	int				signal_count;
++	struct timer_list	cts_signal_timer;
++	int			cts_signal_count;
 +	unsigned int		mctrl_prev;
 +#endif /*CONFIG_PERLE_IOLAN*/
  	void			(*rs485_start_tx)(struct uart_8250_port *up, bool toggle_ier);
  	void			(*rs485_stop_tx)(struct uart_8250_port *up, bool toggle_ier);
  
-@@ -189,6 +320,7 @@ void serial8250_do_set_ldisc(struct uart_port *port, struct ktermios *termios);
+@@ -189,6 +328,7 @@ void serial8250_do_set_ldisc(struct uart_port *port, struct ktermios *termios);
  unsigned int serial8250_do_get_mctrl(struct uart_port *port);
  int serial8250_do_startup(struct uart_port *port);
  void serial8250_do_shutdown(struct uart_port *port);
@@ -6559,7 +7121,7 @@ index a95b2d1..4ae0fa7 100644
  void serial8250_do_pm(struct uart_port *port, unsigned int state,
  		      unsigned int oldstate);
  void serial8250_do_set_mctrl(struct uart_port *port, unsigned int mctrl);
-@@ -225,4 +357,31 @@ static inline int rt288x_setup(struct uart_port *p) { return -ENODEV; }
+@@ -225,4 +365,31 @@ static inline int rt288x_setup(struct uart_port *p) { return -ENODEV; }
  static inline int au_platform_setup(struct plat_serial8250_port *p) { return -ENODEV; }
  #endif
  
@@ -6587,7 +7149,7 @@ index a95b2d1..4ae0fa7 100644
 +void perle_serial8250_sigscan_delay_timer(struct timer_list *t);
 +void perle_serial8250_rs232_rts_toggle_timer(struct timer_list *t);
 +void perle_serial8250_rs232_rts_toggle_initial_timer(struct timer_list *t);
-+void perle_serial8250_signal_timer(struct timer_list *t);
++void perle_serial8250_cts_signal_timer(struct timer_list *t);
 +#endif /*CONFIG_PERLE_IOLAN*/
 +
  #endif

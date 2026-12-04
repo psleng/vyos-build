@@ -113,6 +113,7 @@ system {
                 allow "*"
             }
         }
+        timeout "600"
         user igos {
             authentication {
                 encrypted-password '!'

@@ -39,6 +39,9 @@ packages = [
   # than relying on a vyos-1x dependency. igos-cli-onboarding Depends on
   # vyos-custom-queries (pulled transitively via flask-react-web).
   "flask-react-web",
+  # Web shell for the GUI (flask-react-web ttyd@.service); built by
+  # scripts/package-build-iGOS/ttyd
+  "ttyd",
   "igos-cli-onboarding",
 ]
 

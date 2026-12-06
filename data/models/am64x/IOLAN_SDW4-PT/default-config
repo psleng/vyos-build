@@ -68,11 +68,6 @@ service {
                     type key
                 }
             }
-            keys {
-                id myid {
-                    key mykey
-                }
-            }
             rest {
             }
         }
@@ -118,6 +113,7 @@ system {
                 allow "*"
             }
         }
+        timeout "600"
         user igos {
             authentication {
                 encrypted-password '!'

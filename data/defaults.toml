@@ -66,6 +66,16 @@ secure_grub = false
 # (Setup Mode) u-boot.
 sign_grub = false
 
+# Signed system images only (fork feature). Default OFF. When true (or
+# --require-image-signature), the image refuses -- for every caller (CLI, GUI,
+# cloud) and without asking -- any image without a valid minisign signature in
+# "add system image"; vyos-1x reads the marker /usr/share/vyos/keys/
+# signature-required. Requires --minisign-key-dir (the image must trust a
+# signer); the build fails closed otherwise. When false, an image with a missing
+# or invalid signature is asked about (default No) in the CLI and GUI, and
+# refused for unattended installs (API, cloud).
+require_image_signature = false
+
 squashfs_compression_type = "lz4 -b 1M -no-fragments"
 
 website_url = "https://vyos.io"

@@ -115,6 +115,9 @@ packages = [
   # independent first-boot provisioning). igos-cli-onboarding Depends on
   # vyos-custom-queries, which flask-react-web already pulls in.
   "flask-react-web",
+  # Web shell for the GUI (flask-react-web ttyd@.service); built by
+  # scripts/package-build-iGOS/ttyd
+  "ttyd",
   "igos-cli-onboarding",
   # Signature-enforcing grub modules for secure_grub = true (see above). Must
   # Provide igos-grub-secure; built by scripts/package-build-iGOS/grub2.

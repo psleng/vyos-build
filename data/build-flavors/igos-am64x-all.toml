@@ -143,7 +143,8 @@ models_dir = "am64x"
 # the image via the arm64 layer + live-build's grub-efi stage.
 uboot_payload = "u-boot-am64xx-igos-secure"
 # Boards whose MPK key hash is burned into the SoC (HS-SE) need the fused
-# u-boot (nexus-build IGOS_SECURE=1 IGOS_FUSED=1): use this line instead.
+# u-boot, built alongside the -secure one by IGOS_SECURE=1: use this line
+# instead. Each runs only on its own SoC type.
 # uboot_payload = "u-boot-am64xx-igos-fused"
 
 # Squashfs compression — favor BOOT SPEED over image size on this slow ARM SoC.

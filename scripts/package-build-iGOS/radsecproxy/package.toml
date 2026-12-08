@@ -1,0 +1,37 @@
+# radsecproxy (RADIUS over TLS, RadSec) for igOS: Debian's 1.11.5 packaging
+# rebuilt for bookworm. Bookworm's own 1.9.2 lacks ServerName, SNI,
+# certificate reload on SIGHUP and RequireMessageAuthenticator, which the
+# RadSec design needs (vyos-1x docs/igos-radsec-design.md §3.1).
+#
+# The 1.11.5 packaging targets trixie's debhelper; the pre_build_hook makes it
+# build with bookworm's 13.11:
+# - compat 13, without dh-sequence-installsysusers / dh-sequence-single-binary
+#   (the rules file already installs into debian/radsecproxy)
+# - an explicit Depends line (compat 14 adds shlibs/misc automatically)
+# - the sysusers file installed the way dh_installsysusers would, and the
+#   radsecproxy user created in postinst before the service is touched
+# - the service installed but neither enabled nor started: vyos-1x generates
+#   its own configuration and starts it only when RadSec is configured
+[[packages]]
+name = "radsecproxy"
+commit_id = "debian/1.11.5-1"
+scm_url = "https://salsa.debian.org/debian/radsecproxy.git"
+pre_build_hook = """
+set -e
+sed -i -e 's/debhelper-compat (= 14)/debhelper-compat (= 13)/' \
+       -e '/dh-sequence-installsysusers/d' \
+       -e '/dh-sequence-single-binary/d' \
+       -e 's/^Architecture: any$/Architecture: any\\nDepends: ${shlibs:Depends}, ${misc:Depends}/' debian/control
+cat >> debian/rules <<'RULES'
+
+override_dh_installsystemd:
+	install -D -m 0644 debian/radsecproxy.sysusers debian/radsecproxy/usr/lib/sysusers.d/radsecproxy.conf
+	dh_installsystemd --no-enable --no-start
+
+override_dh_installinit:
+	dh_installinit --no-start
+RULES
+sed -i 's/^#DEBHELPER#$/if [ "$1" = configure ] \\&\\& command -v systemd-sysusers >\\/dev\\/null; then systemd-sysusers radsecproxy.conf || true; fi\\n\\n#DEBHELPER#/' debian/radsecproxy.postinst
+DEBEMAIL=psleng@perle.com DEBFULLNAME="Perle Systems" dch -b -v 1.11.5-1~igos12+1 -D bookworm "Rebuild for igOS (bookworm): debhelper compat 13, sysusers installed directly, service not enabled or started."
+"""
+build_cmd = "dpkg-buildpackage -uc -us -tc -b"

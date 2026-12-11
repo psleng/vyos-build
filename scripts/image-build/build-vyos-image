@@ -28,6 +28,7 @@ import json
 import base64
 import shlex
 import shutil
+import subprocess
 import argparse
 import datetime
 import functools
@@ -1427,8 +1428,23 @@ Pin-Priority: 600
 
         ## Add local packages
         local_packages = glob.glob("../packages/*.deb")
+        ## Fork-only: a board's u-boot comes as several packages (e.g.
+        ## u-boot-<machine>-secure for HS-FS and u-boot-<machine>-fused for
+        ## HS-SE SoCs) that conflict on igos-u-boot, and live-build installs
+        ## every local package: copy in only the one uboot_payload names.
+        _uboot = build_config.get("uboot_payload")
+        _uboot = set() if not _uboot or _uboot == "none" else \
+            {_uboot} if isinstance(_uboot, str) else set(_uboot)
         if local_packages:
             for f in local_packages:
+                _fields = subprocess.run(["dpkg-deb", "-f", f, "Package", "Provides"],
+                                         capture_output=True, text=True).stdout
+                _name = re.search(r"^Package:\s*(\S+)", _fields, re.M)
+                _provides = re.search(r"^Provides:\s*(.*)$", _fields, re.M)
+                if _name and _provides and "igos-u-boot" in re.split(r"[,\s]+", _provides.group(1)) \
+                        and _name.group(1) not in _uboot:
+                    print(f"I: skipping local package {os.path.basename(f)} (not the flavor's uboot_payload)")
+                    continue
                 shutil.copy(
                     f, os.path.join(defaults.LOCAL_PACKAGES_PATH, os.path.basename(f))
                 )

@@ -47,6 +47,7 @@ system {
             command-policy {
                 allow "*"
             }
+            password-reset
         }
         timeout "600"
         user igos {

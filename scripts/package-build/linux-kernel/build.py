@@ -17,6 +17,7 @@
 
 import datetime
 import glob
+import hashlib
 import shutil
 import sys
 import toml
@@ -195,11 +196,32 @@ def merge_dicts(defaults, package):
     return {**defaults, **package}
 
 
+def import_kernel_org_keys(*users):
+    """Import kernel.org release signing keys into the gpg keyring.
+
+    kernel.org's WKD answers every lookup with its whole developer keyring
+    (~2 MB), which gpg rejects ("Provided object is too large"), so
+    `gpg2 --locate-keys` cannot fetch them. Download the blob ourselves and
+    import it minimally instead.
+    """
+    alphabet = 'ybndrfg8ejkmcpqxot1uwisza345h769' # z-base-32
+    for user in users:
+        bits = ''.join(f'{b:08b}' for b in hashlib.sha1(user.encode()).digest())
+        zbase32 = ''.join(alphabet[int(bits[i:i + 5], 2)] for i in range(0, 160, 5))
+        key_file = f'{user}.kernel.org.gpg'
+        run(['curl', '-fsSL', '-o', key_file,
+             f'https://kernel.org/.well-known/openpgpkey/hu/{zbase32}?l={user}'], check=True)
+        run(['gpg2', '--import-options', 'import-minimal,self-sigs-only',
+             '--import', key_file], check=True)
+        os.remove(key_file)
+    run(['gpg2', '--locate-keys'] + [f'{u}@kernel.org' for u in users], check=True)
+
+
 def build_kernel(kernel_version) -> str:
     """Build the Linux kernel"""
     source_dir = 'linux' # Git source repo name - preferred over TAR
     if not os.path.exists(source_dir):
-        run(['gpg2', '--locate-keys', 'torvalds@kernel.org', 'gregkh@kernel.org'], check=True)
+        import_kernel_org_keys('torvalds', 'gregkh')
         run(['curl', '-OL', f'https://www.kernel.org/pub/linux/kernel/v6.x/linux-{kernel_version}.tar.xz'], check=True)
         run(['curl', '-OL', f'https://www.kernel.org/pub/linux/kernel/v6.x/linux-{kernel_version}.tar.sign'], check=True)
         # Using pipes to handle decompression and verification

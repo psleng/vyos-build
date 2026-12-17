@@ -1,6 +1,11 @@
 interfaces {
     ethernet eth0 {
         address dhcp
+        ipv6 {
+            address {
+                autoconf
+            }
+        }
     }
     loopback lo {
     }

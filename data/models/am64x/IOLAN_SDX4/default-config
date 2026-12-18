@@ -1,3 +1,185 @@
+firewall {
+    global-options {
+        state-policy {
+            established {
+                action accept
+            }
+            invalid {
+                action drop
+            }
+            related {
+                action accept
+            }
+        }
+    }
+    group {
+        interface-group UPLINK {
+            interface eth0
+        }
+        port-group MGMT-PORTS {
+            port 22
+            port 80
+            port 443
+        }
+        port-group SERIAL-PORTS {
+        }
+    }
+    ipv4 {
+        forward {
+            filter {
+                default-action drop
+                rule 20 {
+                    action accept
+                    connection-status {
+                        nat destination
+                    }
+                    description "port forwards (nat destination)"
+                }
+                rule 30 {
+                    action accept
+                    description "route via uplink (delete disable to enable)"
+                    disable
+                    inbound-interface {
+                        group UPLINK
+                    }
+                }
+            }
+        }
+        input {
+            filter {
+                default-action drop
+                rule 10 {
+                    action accept
+                    description loopback
+                    inbound-interface {
+                        name lo
+                    }
+                }
+                rule 20 {
+                    action accept
+                    description "DHCP client replies"
+                    destination {
+                        port 68
+                    }
+                    protocol udp
+                    source {
+                        port 67
+                    }
+                }
+                rule 30 {
+                    action accept
+                    description "management on uplink"
+                    destination {
+                        group {
+                            port-group MGMT-PORTS
+                        }
+                    }
+                    inbound-interface {
+                        group UPLINK
+                    }
+                    protocol tcp
+                }
+                rule 40 {
+                    action accept
+                    description "serial line ports"
+                    destination {
+                        group {
+                            port-group SERIAL-PORTS
+                        }
+                    }
+                    inbound-interface {
+                        group UPLINK
+                    }
+                    protocol tcp_udp
+                }
+                rule 50 {
+                    action accept
+                    description ping
+                    icmp {
+                        type-name echo-request
+                    }
+                    protocol icmp
+                }
+            }
+        }
+    }
+    ipv6 {
+        forward {
+            filter {
+                default-action drop
+                rule 20 {
+                    action accept
+                    connection-status {
+                        nat destination
+                    }
+                    description "port forwards (nat destination)"
+                }
+                rule 30 {
+                    action accept
+                    description "route via uplink (delete disable to enable)"
+                    disable
+                    inbound-interface {
+                        group UPLINK
+                    }
+                }
+            }
+        }
+        input {
+            filter {
+                default-action drop
+                rule 10 {
+                    action accept
+                    description loopback
+                    inbound-interface {
+                        name lo
+                    }
+                }
+                rule 15 {
+                    action accept
+                    description "ICMPv6 (ND, RA, errors)"
+                    protocol ipv6-icmp
+                }
+                rule 20 {
+                    action accept
+                    description "DHCPv6 client replies"
+                    destination {
+                        port 546
+                    }
+                    protocol udp
+                    source {
+                        port 547
+                    }
+                }
+                rule 30 {
+                    action accept
+                    description "management on uplink"
+                    destination {
+                        group {
+                            port-group MGMT-PORTS
+                        }
+                    }
+                    inbound-interface {
+                        group UPLINK
+                    }
+                    protocol tcp
+                }
+                rule 40 {
+                    action accept
+                    description "serial line ports"
+                    destination {
+                        group {
+                            port-group SERIAL-PORTS
+                        }
+                    }
+                    inbound-interface {
+                        group UPLINK
+                    }
+                    protocol tcp_udp
+                }
+            }
+        }
+    }
+}
 interfaces {
     ethernet eth0 {
         address dhcp
@@ -26,9 +208,6 @@ service {
     https {
         api {
             graphql {
-                authentication {
-                    type key
-                }
             }
             rest {
             }
@@ -36,21 +215,14 @@ service {
         enable-http-redirect
     }
     ntp {
-        allow-client {
-            address "127.0.0.0/8"
-            address "169.254.0.0/16"
-            address "10.0.0.0/8"
-            address "172.16.0.0/12"
-            address "192.168.0.0/16"
-            address "::1/128"
-            address "fe80::/10"
-            address "fc00::/7"
+        server time.cloudflare.com {
+            nts
         }
-        server 0.pool.ntp.org {
+        server nts.netnod.se {
+            nts
         }
-        server 1.pool.ntp.org {
-        }
-        server 2.pool.ntp.org {
+        server ptbtime1.ptb.de {
+            nts
         }
     }
 }
@@ -74,16 +246,16 @@ system {
             command-policy {
                 allow "*"
             }
+            password-reset
         }
         timeout "600"
         user igos {
             authentication {
                 encrypted-password '!'
-                plaintext-password ""
             }
         }
     }
-	name-server eth0
+    name-server eth0
     option {
         reboot-on-upgrade-failure 5
     }

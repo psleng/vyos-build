@@ -1,17 +1,203 @@
-interfaces {
-    bridge br1 {
-        address 192.168.1.1/24
-        address fd08::1/8
-        member {
-            interface eth0 {
+firewall {
+    global-options {
+        state-policy {
+            established {
+                action accept
             }
-         }
+            invalid {
+                action drop
+            }
+            related {
+                action accept
+            }
+        }
+    }
+    group {
+        interface-group LAN {
+            interface eth0
+        }
+        interface-group WAN {
+            interface wwan0
+        }
+        port-group SERIAL-PORTS {
+        }
+        port-group WAN-OPEN {
+        }
+    }
+    ipv4 {
+        forward {
+            filter {
+                default-action drop
+                rule 10 {
+                    action accept
+                    description "LAN to anywhere"
+                    inbound-interface {
+                        group LAN
+                    }
+                }
+                rule 20 {
+                    action accept
+                    connection-status {
+                        nat destination
+                    }
+                    description "port forwards (nat destination)"
+                }
+            }
+        }
+        input {
+            filter {
+                default-action drop
+                rule 10 {
+                    action accept
+                    description loopback
+                    inbound-interface {
+                        name lo
+                    }
+                }
+                rule 20 {
+                    action accept
+                    description "DHCP client replies"
+                    destination {
+                        port 68
+                    }
+                    protocol udp
+                    source {
+                        port 67
+                    }
+                }
+                rule 30 {
+                    action accept
+                    description "LAN to router"
+                    inbound-interface {
+                        group LAN
+                    }
+                }
+                rule 40 {
+                    action accept
+                    description "customer-opened ports on WAN"
+                    destination {
+                        group {
+                            port-group WAN-OPEN
+                        }
+                    }
+                    inbound-interface {
+                        group WAN
+                    }
+                    protocol tcp_udp
+                }
+                rule 50 {
+                    action accept
+                    description "serial line ports"
+                    destination {
+                        group {
+                            port-group SERIAL-PORTS
+                        }
+                    }
+                    inbound-interface {
+                        group WAN
+                    }
+                    protocol tcp_udp
+                }
+            }
+        }
+    }
+    ipv6 {
+        forward {
+            filter {
+                default-action drop
+                rule 10 {
+                    action accept
+                    description "LAN to anywhere"
+                    inbound-interface {
+                        group LAN
+                    }
+                }
+            }
+        }
+        input {
+            filter {
+                default-action drop
+                rule 10 {
+                    action accept
+                    description loopback
+                    inbound-interface {
+                        name lo
+                    }
+                }
+                rule 14 {
+                    action drop
+                    description "no ping from WAN"
+                    icmpv6 {
+                        type-name echo-request
+                    }
+                    inbound-interface {
+                        group WAN
+                    }
+                    protocol ipv6-icmp
+                }
+                rule 15 {
+                    action accept
+                    description "ICMPv6 (ND, RA, errors)"
+                    protocol ipv6-icmp
+                }
+                rule 20 {
+                    action accept
+                    description "DHCPv6 client replies"
+                    destination {
+                        port 546
+                    }
+                    protocol udp
+                    source {
+                        port 547
+                    }
+                }
+                rule 30 {
+                    action accept
+                    description "LAN to router"
+                    inbound-interface {
+                        group LAN
+                    }
+                }
+                rule 40 {
+                    action accept
+                    description "customer-opened ports on WAN"
+                    destination {
+                        group {
+                            port-group WAN-OPEN
+                        }
+                    }
+                    inbound-interface {
+                        group WAN
+                    }
+                    protocol tcp_udp
+                }
+                rule 50 {
+                    action accept
+                    description "serial line ports"
+                    destination {
+                        group {
+                            port-group SERIAL-PORTS
+                        }
+                    }
+                    inbound-interface {
+                        group WAN
+                    }
+                    protocol tcp_udp
+                }
+            }
+        }
+    }
+}
+interfaces {
+    ethernet eth0 {
+        address 192.168.1.1/24
+        address fd08::1/64
     }
     loopback lo {
     }
     wwan wwan0 {
         ipv6-bridging {
-            interface br1
+            interface eth0
         }
     }
 }
@@ -29,12 +215,13 @@ nat {
 }
 service {
     dhcp-server {
-        listen-interface br1
+        listen-interface eth0
         shared-network-name default-dhcp-pool {
             subnet 192.168.1.0/24 {
                 option {
                     default-router 192.168.1.1
                     name-server 192.168.1.1
+                    ntp-server 192.168.1.1
                 }
                 range range_1 {
                     start 192.168.1.100
@@ -47,15 +234,13 @@ service {
     dns {
         forwarding {
             allow-from 0.0.0.0/0
+            dhcp wwan0
             listen-address 192.168.1.1
         }
     }
     https {
         api {
             graphql {
-                authentication {
-                    type key
-                }
             }
             rest {
             }
@@ -65,19 +250,20 @@ service {
     ntp {
         allow-client {
             address "127.0.0.0/8"
-            address "169.254.0.0/16"
-            address "10.0.0.0/8"
-            address "172.16.0.0/12"
-            address "192.168.0.0/16"
+            address "192.168.1.0/24"
             address "::1/128"
             address "fe80::/10"
-            address "fc00::/7"
+            address "fd08::/64"
         }
-        server 0.pool.ntp.org {
+        interface eth0
+        server time.cloudflare.com {
+            nts
         }
-        server 1.pool.ntp.org {
+        server nts.netnod.se {
+            nts
         }
-        server 2.pool.ntp.org {
+        server ptbtime1.ptb.de {
+            nts
         }
     }
 }
@@ -101,12 +287,12 @@ system {
             command-policy {
                 allow "*"
             }
+            password-reset
         }
         timeout "600"
         user igos {
             authentication {
                 encrypted-password '!'
-                plaintext-password ""
             }
         }
     }

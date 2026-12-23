@@ -72,6 +72,10 @@ systemctl disable suricata.service
 systemctl disable vyconfd.service
 systemctl disable vpp.service
 systemctl disable vyos-netlinkd.service
+# rpcbind (port 111) is only needed for NFSv3 locking (serial port buffer on
+# an NFS server). rpc-statd.service Requires=rpcbind.socket and mount.nfs
+# starts rpc-statd via start-statd, so rpcbind still comes up on demand.
+systemctl disable rpcbind.socket rpcbind.service
 
 echo I: Enabling services
 systemctl enable vyos-hostsd.service
@@ -88,4 +92,6 @@ systemctl enable vyos-system-update.service
 
 echo I: Masking services
 systemctl mask systemd-journald-audit.socket
+# Trap receiver (udp 162): igOS only sends traps (service snmp trap-target)
+systemctl mask snmptrapd.socket
 systemctl --global mask gpg-agent.service gpg-agent.socket gpg-agent-ssh.socket gpg-agent-extra.socket gpg-agent-browser.socket dirmngr.socket

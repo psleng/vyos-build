@@ -12,7 +12,7 @@ image_name_prefix = "vyos"
 # Enable dm-verity integrity protection of the root squashfs (see
 # igos-am64x-all.toml / data/defaults.toml). Arms root-hash baking into the
 # initramfs + fail-closed verify at boot.
-dm_verity = false
+dm_verity = true
 
 # Secure-boot signing: GPG detached-sign the FINAL kernel + initrd (hook
 # 29-igos-sign-boot.binary; see igos-am64x-all.toml / data/defaults.toml).
